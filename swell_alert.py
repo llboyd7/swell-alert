@@ -16,6 +16,7 @@ session afterward — ratings land in sessions.csv for calibration.
 
 import csv
 import json
+import math
 import os
 import re
 import smtplib
@@ -110,9 +111,20 @@ IDEAL_SWELL_MAX_DEG = 180   # S
 # (August St) is an open beach and feels the wind.
 SPOTS = {
     "outfront":  {"name": "Out Front (August St)", "jetty_block": None},
-    "masonboro": {"name": "Masonboro",             "jetty_block": (300, 67)},  # NW→N→ENE blocked
+    "masonboro": {"name": "Masonboro",             "jetty_block": (300, 67),   # NW→N→ENE blocked
+                  "shoal_tide": True},  # outer shoals bleed the swell below mid-tide (user's theory)
 }
 DEFAULT_SPOT = "outfront"
+
+# ── TIDE (NOAA CO-OPS, Wrightsville Beach 8658163) ──────────────
+# Masonboro's OUTER SHOALS slow/soften the swell until the tide is ~mid or higher,
+# UNLESS it's really big (then it breaks through at any tide). Calibrated to 6 Mase
+# sessions: 11/23 same swell went "slow" at 31% tide -> "punchy" at 49% (crossed mid);
+# 10/30 "needed more water" at 43%; but 10/26 was A- at 1% tide on 4.3ft nearshore
+# (big enough to ignore the shoals). Rule below fits all six.
+TIDE_STATION = "8658163"
+TIDE_MID_FRAC = 0.45              # stage (0=low .. 1=high) at/above this = enough water
+TIDE_OVERRIDE_NEARSHORE_FT = 4.0  # nearshore this big breaks through the shoals at any tide
 
 COOLDOWN_HOURS = 12
 
@@ -286,6 +298,62 @@ def wind_effect(spot, wdeg, wkt):
             return "blown"                            # offshore gale, can't paddle out
         return "soften" if wk > LIVE_MAX_WIND_KT else "clean"  # strong offshore (open) = bumpy
     return "blown" if wk > LIVE_MAX_WIND_KT else "soften"      # cross-shore
+
+
+def _to_eastern(utc_dt):
+    """UTC -> America/New_York (DST-aware if tzdata present, else EST fallback)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return utc_dt.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        return utc_dt - timedelta(hours=5)   # EST fallback (winter surf season)
+
+
+def fetch_tide_stage(now_utc=None):
+    """Masonboro tide 'fullness': returns (stage, rising, next_high_str) where stage is
+    0.0 (dead low) .. 1.0 (dead high), cosine-interpolated between the bracketing NOAA
+    hi/lo predictions. Returns None if the tide API can't be reached — FAIL OPEN, never
+    block an alert on a tide hiccup. Station 8658163 (Wrightsville Beach).
+    Note: legacy host tidesandcurrents.noaa.gov/api/datagetter (api.tidesandcurrents.gov
+    is the newer alias; legacy is used because it resolves everywhere this has run)."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    try:
+        d0 = (now_utc - timedelta(days=1)).strftime("%Y%m%d")
+        d1 = (now_utc + timedelta(days=1)).strftime("%Y%m%d")
+        url = ("https://tidesandcurrents.noaa.gov/api/datagetter"
+               f"?begin_date={d0}&end_date={d1}&station={TIDE_STATION}"
+               "&product=predictions&datum=MLLW&units=english"
+               "&time_zone=gmt&format=json&interval=hilo")
+        preds = json.loads(http_get(url)).get("predictions") or []
+    except Exception as e:
+        print(f"Tide fetch failed (ignoring tide): {e}")
+        return None
+    ext = []
+    for p in preds:
+        try:
+            ext.append((datetime.strptime(p["t"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc),
+                        p["type"]))
+        except (KeyError, ValueError):
+            continue
+    prev = [e for e in ext if e[0] <= now_utc]
+    nxt = [e for e in ext if e[0] > now_utc]
+    if not prev or not nxt:
+        return None
+    t0 = prev[-1][0]
+    t1, ty1 = nxt[0]
+    span = (t1 - t0).total_seconds()
+    if span <= 0:
+        return None
+    phase = (now_utc - t0).total_seconds() / span
+    rising = ty1 == "H"
+    stage = (1 - math.cos(math.pi * phase)) / 2 if rising else (1 + math.cos(math.pi * phase)) / 2
+    nh = next((e[0] for e in ext if e[0] > now_utc and e[1] == "H"), None)
+    if nh:
+        lt = _to_eastern(nh)
+        nh_str = f"{(lt.hour % 12) or 12}{'am' if lt.hour < 12 else 'pm'}"
+    else:
+        nh_str = "?"
+    return stage, rising, nh_str
 
 
 def forecast_day_grade(d, spot=DEFAULT_SPOT):
@@ -539,7 +607,16 @@ def check_buoys(state) -> dict:
                 or (near_dpd is not None and near_dpd >= LIVE_MIN_PERIOD)
     big = size_ft is not None and size_ft >= LIVE_MIN_FACE_FT
 
+    # Tide (Masonboro only): outer shoals bleed the swell below ~mid-tide unless it's
+    # really big. Fail open — if the tide API is down, tide is None and nothing is held.
+    tide = fetch_tide_stage()          # (stage 0..1, rising, next_high_str) or None
+    tide_stage = tide[0] if tide else None
+    if tide:
+        print(f"tide: {tide_stage*100:.0f}% ({'rising' if tide[1] else 'falling'}), "
+              f"next high ~{tide[2]}")
+
     verdicts = {}   # spot -> "clean" | "bumpy" | None
+    tide_held = {}  # spot -> next_high_str, when the shoals are holding it down below mid
     for key in SPOTS:
         we = wind_effect(key, wdeg, wkt)
         if we == "blown":
@@ -553,8 +630,15 @@ def check_buoys(state) -> dict:
         semiclean = (((not seas) or (not height) or (height / seas) >= SHELTER_RATIO_MIN)
                      and steep != "VERY_STEEP")
         spot_clean = offshore_clean or nearshore_clean or (sheltered and semiclean)
-        verdicts[key] = (("clean" if we == "clean" else "bumpy")
-                         if (organized and big and spot_clean) else None)
+        v = (("clean" if we == "clean" else "bumpy")
+             if (organized and big and spot_clean) else None)
+        # Outer-shoal tide gate: below mid-tide the shoals slow the swell at this spot
+        # (it won't break well), unless the nearshore size is big enough to plow through.
+        if (v and SPOTS[key].get("shoal_tide") and tide_stage is not None
+                and size_ft < TIDE_OVERRIDE_NEARSHORE_FT and tide_stage < TIDE_MID_FRAC):
+            v = None
+            tide_held[key] = tide[2]
+        verdicts[key] = v
     any_go = any(verdicts.values())
 
     # SIZE UP (lower tier): real nearshore size even when it's NOT clean — "there's
@@ -592,12 +676,18 @@ def check_buoys(state) -> dict:
                 spot_lines.append(f"  ✅ {nm}: GO — clean")
             elif v == "bumpy":
                 spot_lines.append(f"  🌬️ {nm}: rideable but brisk/bumpy ({wind_txt})")
+            elif key in tide_held:
+                spot_lines.append(f"  ⏳ {nm}: swell's there but the outer shoals are bleeding it "
+                                  f"below mid-tide — should turn on near mid (next high ~{tide_held[key]})")
             else:
                 spot_lines.append(f"  ⛔ {nm}: not today (wind or too small)")
+        tide_line = (f"  Tide: {tide_stage*100:.0f}% ({'rising' if tide[1] else 'falling'}), "
+                     f"next high ~{tide[2]}.\n" if tide else "")
         body = (f"Buoy says GO — Wrightsville\n\n"
                 f"Estimated surf: ~{words}  (nearshore 41110 ~{size_ft}ft)\n"
                 f"  {period:.0f}s {swell_dir} groundswell at Frying Pan Shoals.\n"
-                f"  Wind: {wkt} kt {deg_to_compass(wdeg)} — {wind_txt}\n\n"
+                f"  Wind: {wkt} kt {deg_to_compass(wdeg)} — {wind_txt}\n"
+                f"{tide_line}\n"
                 f"By spot (Masonboro's north jetty shelters N/NE wind; Out Front is open):\n"
                 + "\n".join(spot_lines) + "\n\n"
                 f"Raw buoy readings:\n"
