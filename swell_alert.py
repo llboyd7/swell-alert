@@ -537,6 +537,77 @@ def check_forecast(state) -> dict:
     return state
 
 
+_GRADE_ORDER = {None: 0, "D": 1, "C": 2, "B": 3, "A": 4}
+
+
+def best_forecast_grade(d):
+    """Best letter grade across all spots for a forecast day (a day can be A at
+    Masonboro but not Out Front)."""
+    best = None
+    for sp in SPOTS:
+        g = forecast_day_grade(d, sp)
+        if _GRADE_ORDER[g] > _GRADE_ORDER[best]:
+            best = g
+    return best
+
+
+def check_outlook(state) -> dict:
+    """ONE advance heads-up email for a genuinely epic (Grade-A) forecast day, days
+    ahead — the lead time the dashboard-only forecast couldn't give. HIGH bar on
+    purpose (A only, best spot), so it fires a few times a year, never on marginal
+    swell. Deduped per event: once a swell's A-day is announced, adjacent A-days that
+    appear as it sharpens don't re-email. The day-of buoy GO is still the 'paddle out
+    now' signal (with live size/wind/tide); this is just 'clear your calendar'."""
+    try:
+        forecast = fetch_forecast()
+    except Exception as e:
+        print(f"Outlook fetch failed (non-fatal): {e}")
+        return state
+
+    a_dates = [d["date"] for d in forecast if best_forecast_grade(d) == "A"]
+    today = datetime.now().date()
+    # only remember announced dates that are still upcoming (old events age out)
+    announced = {s for s in state.get("outlook_sent_for", [])
+                 if datetime.strptime(s, "%Y-%m-%d").date() >= today}
+
+    if not a_dates:
+        state["outlook_sent_for"] = sorted(announced)
+        return state
+
+    if announced & set(a_dates):          # overlaps an already-announced event → same swell
+        state["outlook_sent_for"] = sorted(announced | set(a_dates))
+        print(f"Outlook: Grade-A day(s) {a_dates} already announced.")
+        return state
+
+    a_days = [d for d in forecast if d["date"] in a_dates]
+    days_out = (datetime.strptime(a_dates[0], "%Y-%m-%d").date() - today).days
+
+    def line(d):
+        g = best_forecast_grade(d)
+        emoji, _ = GRADE_LABELS.get(g, ("", ""))
+        per = d.get("period_at_max")
+        pstr = f"{per:.0f}s" if per else "?"
+        sd = deg_to_compass(d.get("dir_at_max_deg"))
+        w = (f", 8am wind {d['wind_8am_kt']:.0f}kt {deg_to_compass(d.get('wind_8am_deg'))}"
+             if d.get("wind_8am_kt") is not None else "")
+        return f"  {d['date']}: {emoji} Grade {g} — {d.get('max_total_ft', 0)}ft ({d['max_swell_ft']}ft @ {pstr} {sd}{w})"
+
+    subject = f"🔭 HEADS UP: Grade-A swell projected {a_dates[0]} ({days_out} days out)"
+    body = ("The model is showing a genuinely good day coming — Wrightsville Beach.\n\n"
+            "Grade-A day(s) in the 7-day window:\n"
+            + "\n".join(line(d) for d in a_days) + "\n\n"
+            "This is the advance heads-up so you can plan. A buoy-confirmed GO still\n"
+            "follows when the energy actually lands at Frying Pan Shoals — that's your\n"
+            "'paddle out now' signal, with live size, wind, and tide.\n\n"
+            "(Forecast grade doesn't include tide yet — the day-of GO does, for Masonboro.)\n"
+            "Model: Open-Meteo GFS-Wave. Expect refinement as it nears.\n"
+            "Live dashboard: https://llboyd7.github.io/swell-alert/\n")
+    send_email(subject, body)
+    state["outlook_sent_for"] = sorted(announced | set(a_dates))
+    print(f"Outlook HEADS-UP sent for {a_dates} ({days_out}d out)")
+    return state
+
+
 def shoal_factor(period):
     """Long-period swell stands up more as it shoals onto the sandbars.
     Rough surfer heuristic mapping deep-water period -> face multiplier."""
@@ -722,9 +793,13 @@ def check_buoys(state) -> dict:
 
 def main():
     state = load_state()
-    # OUTLOOK/INCOMING forecasts now live on the always-current dashboard, not
-    # email. Email is reserved for the single LIVE "GO" alert so it means one
-    # thing: paddle out now. (check_forecast is kept but no longer emails.)
+    # Two emails only, each meaning one thing:
+    #   • HEADS UP — a Grade-A day is coming (days of lead time; a few times a year).
+    #   • GO       — the buoys confirm it's rideable NOW (paddle out), with tide/wind.
+    # The full C/D forecast still lives on the always-current dashboard, not email.
+    # (check_forecast's old OUTLOOK/INCOMING pair stays in the file but isn't called —
+    #  it spammed on 1ft forerunners; check_outlook replaces it with a hard A-only gate.)
+    state = check_outlook(state)
     state = check_buoys(state)
     save_state(state)
 
